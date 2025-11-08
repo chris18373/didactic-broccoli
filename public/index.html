@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chat Global Morse</title>
+    <style>
+        body { font-family: sans-serif; margin: 0; padding: 20px; background-color: #2e3440; color: #eceff4; }
+        #app { max-width: 900px; margin: 0 auto; display: flex; gap: 20px; }
+        #contactos, #chat-area { border-radius: 8px; padding: 15px; background-color: #3b4252; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1); }
+        #contactos { flex-basis: 30%; }
+        #chat-area { flex-basis: 70%; display: flex; flex-direction: column; }
+        .usuario-item { cursor: pointer; padding: 8px; margin-bottom: 5px; background-color: #4c566a; border-radius: 4px; }
+        .usuario-item:hover { background-color: #5e687c; }
+        #log-chat { flex-grow: 1; border: 1px solid #4c566a; padding: 10px; margin-bottom: 10px; overflow-y: scroll; height: 400px; }
+        #morse-buttons button { padding: 10px 15px; font-size: 1.2em; cursor: pointer; margin-right: 5px; background-color: #88c0d0; border: none; border-radius: 4px; color: #2e3440; }
+        #morse-buttons button:hover { background-color: #8fbcbb; }
+        #entrada-morse { font-size: 1.2em; padding: 10px; background-color: #4c566a; color: #eceff4; border: none; border-radius: 4px; width: 100%; margin-bottom: 10px; }
+        .mensaje { margin-bottom: 8px; padding: 5px; border-radius: 4px; background-color: #4c566a; }
+        .mensaje strong { color: #8fbcbb; }
+        .mi-mensaje { text-align: right; }
+    </style>
+</head>
+<body>
+    <h1>Chat Global Morse 🌐</h1>
+    <p>Mi ID: <strong id="mi-nombre">Cargando...</strong></p>
+    <div id="app">
+        
+        <div id="contactos">
+            <h2>Usuarios Activos</h2>
+            <div id="lista-usuarios"></div>
+        </div>
+        
+        <div id="chat-area">
+            <h2 id="chat-actual">Selecciona un usuario para chatear</h2>
+            <div id="log-chat"></div>
+            
+            <div id="entrada-chat">
+                <input type="text" id="entrada-morse" readonly placeholder="Escribe en Morse...">
+                <div id="morse-buttons">
+                    <button onclick="agregarMorse('.')">Punto (&middot;)</button>
+                    <button onclick="agregarMorse('-')">Raya (-)</button>
+                    <button onclick="agregarMorse(' ')">Espacio (Letra)</button>
+                    <button onclick="enviarMensaje()">Enviar</button>
+                    <button onclick="limpiarEntrada()">Limpiar</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/socket.io/socket.io.js"></script>
+
+    <script>
+        // --- 1. Tablas de Traducción Morse ---
+        const MORSE_TO_TEXT = {
+            '.-': 'A', '-...': 'B', '-.-.': 'C', '-..': 'D', '.': 'E', '..-.': 'F', '--.': 'G', '....': 'H', '..': 'I',
+            '.---': 'J', '-.-': 'K', '.-..': 'L', '--': 'M', '-.': 'N', '---': 'O', '.--.': 'P', '--.-': 'Q', '.-.': 'R',
+            '...': 'S', '-': 'T', '..-': 'U', '...-': 'V', '.--': 'W', '-..-': 'X', '-.--': 'Y', '--..': 'Z',
+            '-----': '0', '.----': '1', '..---': '2', '...--': '3', '....-': '4', '.....': '5', '-....': '6',
+            '--...': '7', '---..': '8', '----.': '9', '/': ' ' // Espacio entre palabras
+        };
+
+        const TEXT_TO_MORSE = {};
+        for (const morse in MORSE_TO_TEXT) {
+            TEXT_TO_MORSE[MORSE_TO_TEXT[morse]] = morse;
+        }
+
+        // --- 2. Variables de Estado ---
+        let socket;
+        let miID;
+        let miNombre;
+        let salaActual = null;
+        let morseEntrada = ''; // Almacena la secuencia actual de morse
+
+        // --- 3. Funciones de Conexión ---
+        // Conexión al servidor (automáticamente intentará el host que sirve el archivo)
+        function conectar() {
+            socket = io();
+
+            // Notificación de mi ID
+            socket.on('mi_id', (data) => {
+                miID = data.id;
+                miNombre = data.nombre;
+                document.getElementById('mi-nombre').textContent = `${miNombre} (${miID})`;
+            });
+
+            // Actualizar lista de usuarios activos
+            socket.on('usuarios_activos', (usuarios) => {
+                const listaUsuarios = document.getElementById('lista-usuarios');
+                listaUsuarios.innerHTML = ''; // Limpia la lista
+                
+                for (const id in usuarios) {
+                    if (id !== miID) { // No me muestro a mí mismo
+                        const item = document.createElement('div');
+                        item.className = 'usuario-item';
+                        item.textContent = usuarios[id];
+                        item.onclick = () => solicitarChat(id);
+                        listaUsuarios.appendChild(item);
+                    }
+                }
+            });
+
+            // Recibir invitación de chat privado
+            socket.on('invitacion_chat', (data) => {
+                const { salaID, nombreEmisor, idEmisor } = data;
+                if (confirm(`¡${nombreEmisor} quiere chatear contigo! ¿Aceptar?`)) {
+                    salaActual = salaID;
+                    socket.emit('unirse_a_sala', salaID);
+                    document.getElementById('chat-actual').textContent = `Chat con ${nombreEmisor}`;
+                    limpiarLogChat();
+                }
+            });
+            
+            // Confirmación de sala creada (para el emisor)
+            socket.on('sala_creada', (salaID) => {
+                salaActual = salaID;
+                document.getElementById('chat-actual').textContent = 'Chat iniciado (esperando respuesta...)';
+                limpiarLogChat();
+            });
+
+            // Recibir mensaje en la sala privada
+            socket.on('mensaje_privado', (data) => {
+                mostrarMensaje(data);
+                if (data.emisorID !== miID) {
+                    reproducirMorse(data.morse); // Reproducir solo si no es mi mensaje
+                }
+            });
+        }
+        
+        // --- 4. Funciones de Lógica de Chat ---
+
+        function solicitarChat(idDestino) {
+            if (idDestino === miID) return;
+            socket.emit('solicitar_chat', idDestino);
+        }
+        
+        function limpiarLogChat() {
+            document.getElementById('log-chat').innerHTML = '';
+        }
+
+        function mostrarMensaje(data) {
+            const logChat = document.getElementById('log-chat');
+            const mensajeDiv = document.createElement('div');
+            const isMe = data.emisorID === miID;
+            
+            mensajeDiv.className = isMe ? 'mensaje mi-mensaje' : 'mensaje';
+            mensajeDiv.innerHTML = `
+                <strong>${data.nombre}</strong> (${data.timestamp})<br>
+                Morse: ${data.morse}<br>
+                Texto: ${data.texto}
+            `;
+            logChat.appendChild(mensajeDiv);
+            logChat.scrollTop = logChat.scrollHeight; // Scroll al final
+        }
+
+        // --- 5. Funciones de Codificación Morse (Botones) ---
+
+        function traducirSecuencia(secuencia) {
+            const letras = secuencia.split(' ');
+            let texto = '';
+            for (const morse of letras) {
+                if (morse === '') {
+                    texto += ' '; // Doble espacio significa espacio entre palabras
+                } else if (MORSE_TO_TEXT[morse]) {
+                    texto += MORSE_TO_TEXT[morse];
+                } else {
+                    texto += '?'; // Carácter no reconocido
+                }
+            }
+            return texto;
+        }
+
+        function actualizarEntrada() {
+            const entradaElement = document.getElementById('entrada-morse');
+            entradaElement.value = morseEntrada; // Muestra la secuencia de morse
+            entradaElement.placeholder = `Texto: ${traducirSecuencia(morseEntrada)}`; // Muestra la traducción
+        }
+
+        function agregarMorse(simbolo) {
+            if (simbolo === ' ') {
+                // Espacio entre letras. Si ya hay un espacio, añade otro (para espacio entre palabras)
+                if (morseEntrada.endsWith(' ')) {
+                    morseEntrada += ' ';
+                } else if (morseEntrada.length > 0) {
+                    morseEntrada += ' ';
+                }
+            } else {
+                // Punto o raya
+                morseEntrada += simbolo;
+            }
+            actualizarEntrada();
+        }
+
+        function limpiarEntrada() {
+            morseEntrada = '';
+            actualizarEntrada();
+        }
+
+        function enviarMensaje() {
+            if (!salaActual) {
+                alert('Debes seleccionar un usuario para iniciar un chat.');
+                return;
+            }
+            if (morseEntrada.trim() === '') return;
+
+            const textoTraducido = traducirSecuencia(morseEntrada).trim();
+            const morseFinal = morseEntrada.trim();
+
+            socket.emit('enviar_mensaje_morse', {
+                salaID: salaActual,
+                morse: morseFinal,
+                texto: textoTraducido
+            });
+
+            // Muestra mi propio mensaje inmediatamente
+            mostrarMensaje({
+                emisorID: miID,
+                nombre: miNombre,
+                morse: morseFinal,
+                texto: textoTraducido,
+                timestamp: new Date().toLocaleTimeString()
+            });
+
+            limpiarEntrada(); // Limpia el campo después de enviar
+        }
+        
+        // --- 6. Funciones de Audio Morse ---
+
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        
+        function reproducirMorse(secuencia) {
+            if (!secuencia) return;
+            const oscillator = audioContext.createOscillator();
+            const gainNode = audioContext.createGain();
+            
+            oscillator.type = 'sine'; // Tono simple
+            oscillator.frequency.setValueAtTime(600, audioContext.currentTime); // 600 Hz
+            
+            oscillator.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+            
+            // Parámetros de tiempo (unidad base = 100ms)
+            const unidad = 0.1; 
+            let tiempoActual = audioContext.currentTime;
+            
+            // Reemplazar espacios de letra (1 unidad) por un separador simple, y espacios de palabra (2 espacios) por '/')
+            secuencia = secuencia.replace(/  /g, '/');
+
+            for (let i = 0; i < secuencia.length; i++) {
+                const char = secuencia[i];
+                let duracion;
+                let pausa;
+
+                if (char === '.') {
+                    duracion = unidad;   // Punto: 1 unidad
+                    pausa = unidad;      // Pausa entre elementos: 1 unidad
+                } else if (char === '-') {
+                    duracion = 3 * unidad; // Raya: 3 unidades
+                    pausa = unidad;        // Pausa entre elementos: 1 unidad
+                } else if (char === ' ') {
+                    // Pausa entre letras: 3 unidades (ya incluye la unidad de pausa del elemento anterior)
+                    tiempoActual += 2 * unidad;
+                    continue; // No hay tono
+                } else if (char === '/') {
+                    // Pausa entre palabras: 7 unidades (ya incluye la unidad de pausa del elemento anterior y 2 de la letra anterior)
+                    tiempoActual += 4 * unidad;
+                    continue; // No hay tono
+                } else {
+                    continue; // Ignorar otros caracteres
+                }
+                
+                // Iniciar el tono
+                gainNode.gain.setValueAtTime(1, tiempoActual);
+                
+                // Detener el tono
+                gainNode.gain.setValueAtTime(0, tiempoActual + duracion);
+                
+                // Avanzar el tiempo
+                tiempoActual += duracion + pausa;
+            }
+
+            oscillator.start();
+            oscillator.stop(tiempoActual); // Detener el oscilador al finalizar la secuencia
+        }
+        
+        // --- Inicialización ---
+        conectar();
+    </script>
+</body>
+</html>
